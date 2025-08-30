@@ -14,6 +14,16 @@ impl SymbolTable {
     }
 
     pub fn get(&self, frame: usize, name: &str) -> Option<&ExprRef> {
+        // Search from current frame backwards to global scope
+        for i in (0..=frame).rev() {
+            if let Some(expr_ref) = self.0[i].get(name) {
+                return Some(expr_ref);
+            }
+        }
+        None
+    }
+    
+    pub fn get_in_current_frame(&self, frame: usize, name: &str) -> Option<&ExprRef> {
         self.0[frame].get(name)
     }
 

@@ -29,6 +29,14 @@ pub fn run(code: Vec<Token>) {
             }
         }
         Ok(ir) => {
+            // Debug: dump the expression pool
+            if std::env::var("DUMP_EXPRS").unwrap_or_else(|_| "false".to_string()) == "true" {
+                eprintln!("=== Expression Pool ===");
+                for i in 0..ir.size() {
+                    eprintln!("{}: {:?}", i, ir.exprs[i]);
+                }
+                eprintln!("======================");
+            }
             // Interpret the intermediate representation.
             let value = interpreter::run(&ir, expression::ExprRef(0));
             println!("Final value: {}", &value);

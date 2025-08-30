@@ -81,7 +81,13 @@ impl Scanner {
                     TokenValue::Dot
                 }
             }
-            '-' => TokenValue::Operator(Op::Sub),
+            '-' => {
+                if self.match_char('>') {
+                    TokenValue::Arrow
+                } else {
+                    TokenValue::Operator(Op::Sub)
+                }
+            }
             '*' => TokenValue::Operator(Op::Mul),
             '+' => TokenValue::Operator(Op::Add),
             ';' => TokenValue::SemiColon,

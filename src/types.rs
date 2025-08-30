@@ -8,6 +8,10 @@ pub enum LangType {
         name: String,
         parent: Option<Box<LangType>>,
     },
+    Function {
+        params: Vec<(String, LangType)>,  // parameter name and type
+        return_type: Box<LangType>,
+    },
     Unit,
     Unresolved,
 }
@@ -104,6 +108,16 @@ impl fmt::Display for LangType {
                 } else {
                     write!(f, "{}", name)
                 }
+            }
+            Self::Function { params, return_type } => {
+                write!(f, "func(")?;
+                for (i, (name, t)) in params.iter().enumerate() {
+                    if i > 0 {
+                        write!(f, ", ")?;
+                    }
+                    write!(f, "{}: {}", name, t)?;
+                }
+                write!(f, ") -> {}", return_type)
             }
         } // match
     } // fmt

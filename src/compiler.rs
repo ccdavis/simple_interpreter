@@ -90,17 +90,88 @@ impl LanguageParser {
         let look_ahead = self.next_token();
         let (stmt_addr, stmt_type) = match look_ahead.value() {
             TokenValue::Let => self.let_stmt()?,
+            TokenValue::Func => self.func_def()?,
+            TokenValue::Return => self.return_stmt()?,
             TokenValue::Ident(ref name) => {
+                // For identifiers at statement level, we need to determine
+                // if it's an assignment or a function call
+                // Since factor() now handles function calls, we can just parse
+                // this as an expression if it's not an assignment
+                let saved_name = name.clone();
+                let saved_token = look_ahead.clone();
                 self.source.advance();
                 let after_ident = self.next_token();
-                // The identifier might be followed by a '(' : a left hand side function call;
-                // or '[': an index into a collection of some kind; or just an assignment symbol.])
                 match after_ident.value() {
-                    TokenValue::Assign => self.assign_stmt(name, &look_ahead)?,
-                    // Other paths not implemented yet
+                    TokenValue::Assign => self.assign_stmt(&saved_name, &saved_token)?,
                     _ => {
-                        self.print_error("Syntax error.", &after_ident);
-                        std::process::exit(1);
+                        // Not an assignment, so parse as expression starting from the identifier
+                        // This will handle function calls and other expressions
+                        // We need to create the identifier reference first
+                        let ste = self.symbols.get(self.current_frame, &saved_name);
+                        if let Some(value_storage) = ste {
+                            let declared_type = self.target.get_type(*value_storage);
+                            
+                            // Check if it's a function and next token is '('
+                            if after_ident.same_type(&TokenValue::LeftParen) {
+                                // It's a function call - parse the arguments
+                                self.source.consume(&TokenValue::LeftParen);
+                                
+                                let mut args = Vec::new();
+                                let next_token = self.next_token();
+                                if !next_token.same_type(&TokenValue::RightParen) {
+                                    loop {
+                                        // Parse argument name
+                                        let arg_name_token = self.next_token();
+                                        let arg_name = if let TokenValue::Ident(name) = arg_name_token.value() {
+                                            self.source.advance();
+                                            name.clone()
+                                        } else {
+                                            self.print_error("Expected argument name", &arg_name_token);
+                                            std::process::exit(1);
+                                        };
+                                        
+                                        // Parse colon and value
+                                        self.source.consume(&TokenValue::Colon);
+                                        let (arg_value_addr, _arg_type) = self.logical_expression()?;
+                                        args.push((arg_name, arg_value_addr));
+                                        
+                                        // Check for comma or end of args
+                                        let next = self.next_token();
+                                        if next.same_type(&TokenValue::Comma) {
+                                            self.source.advance(); // consume comma
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                self.source.consume(&TokenValue::RightParen);
+                                
+                                // Get return type
+                                let return_type = if let LangType::Function { return_type, .. } = declared_type {
+                                    *return_type
+                                } else {
+                                    self.print_error(&format!("'{}' is not a function", saved_name), &after_ident);
+                                    std::process::exit(1);
+                                };
+                                
+                                // Create function call expression
+                                let call_addr = self.target.add_with_type(
+                                    Expr::FuncCall(saved_name, args),
+                                    &return_type,
+                                );
+                                
+                                (call_addr, return_type)
+                            } else {
+                                // It's just a variable reference
+                                let call_addr = self
+                                    .target
+                                    .add_with_type(Expr::Call(*value_storage), &declared_type);
+                                (*value_storage, declared_type)
+                            }
+                        } else {
+                            self.print_error(&format!("Undeclared identifier '{}'", saved_name), &saved_token);
+                            std::process::exit(1);
+                        }
                     }
                 }
             }
@@ -132,6 +203,11 @@ impl LanguageParser {
         self.source.consume(&TokenValue::Let);
         let look_ahead = self.next_token();
         if let TokenValue::Ident(ref name) = look_ahead.value() {
+            // Check if variable already exists in current scope (not allowing redeclaration in same scope)
+            if self.symbols.get_in_current_frame(self.current_frame, name).is_some() {
+                self.print_error(&format!("Variable '{}' already declared in current scope", name), &look_ahead);
+                std::process::exit(1);
+            }
             self.source.advance();
             self.source.consume(&TokenValue::Assign);
             let (variable_value, variable_type) = self.logical_expression()?;
@@ -180,7 +256,11 @@ impl LanguageParser {
         let if_stmt_addr = self.target.add(Expr::If(cond_addr, ExprRef(0), None));
 
         self.source.consume(&TokenValue::LeftBrace);
+        // Enter new scope for 'then' branch
+        self.current_frame = self.symbols.enter_frame();
         let (then_addr, then_type) = self.statement_list()?;
+        // Exit scope after 'then' branch
+        self.current_frame = self.symbols.exit_frame();
         self.source.consume(&TokenValue::RightBrace);
 
         // The then_addr points to a statement list from which we can compute the location past
@@ -194,7 +274,11 @@ impl LanguageParser {
 
         if self.source.matches(&[TokenValue::Else]) {
             self.source.consume(&TokenValue::LeftBrace);
+            // Enter new scope for 'else' branch
+            self.current_frame = self.symbols.enter_frame();
             let (else_addr, else_type) = self.statement_list()?;
+            // Exit scope after 'else' branch
+            self.current_frame = self.symbols.exit_frame();
             self.source.consume(&TokenValue::RightBrace);
             if then_type.same_as(&else_type) {
                 // The 'else_addr' marks the location where the interpreter should jump to if
@@ -234,7 +318,11 @@ impl LanguageParser {
         let for_stmt_addr = self.target.add(Expr::For(cond_addr, ExprRef(0)));
 
         self.source.consume(&TokenValue::LeftBrace);
+        // Enter new scope for loop body
+        self.current_frame = self.symbols.enter_frame();
         let (loop_addr, loop_type) = self.statement_list()?;
+        // Exit scope after loop body
+        self.current_frame = self.symbols.exit_frame();
         self.source.consume(&TokenValue::RightBrace);
         self.target
             .update(for_stmt_addr, Expr::For(cond_addr, loop_addr));
@@ -258,6 +346,152 @@ impl LanguageParser {
             );
         }
         Ok((output_addr, value_type))
+    }
+
+    fn func_def(&mut self) -> CompileResult {
+        self.source.consume(&TokenValue::Func);
+        
+        // Parse function name
+        let name_token = self.next_token();
+        let func_name = if let TokenValue::Ident(name) = name_token.value() {
+            self.source.advance();
+            name.clone()
+        } else {
+            self.print_error("Expected function name", &name_token);
+            std::process::exit(1);
+        };
+        
+        // Parse parameters
+        self.source.consume(&TokenValue::LeftParen);
+        let mut params = Vec::new();
+        
+        let next_token = self.next_token();
+        if !next_token.same_type(&TokenValue::RightParen) {
+            loop {
+                // Parse parameter name
+                let param_token = self.next_token();
+                let param_name = if let TokenValue::Ident(name) = param_token.value() {
+                    self.source.advance();
+                    name.clone()
+                } else {
+                    self.print_error("Expected parameter name", &param_token);
+                    std::process::exit(1);
+                };
+                
+                // Parse colon and type
+                self.source.consume(&TokenValue::Colon);
+                let param_type = self.parse_type()?;
+                params.push((param_name, param_type));
+                
+                // Check for comma or end of params
+                let next = self.next_token();
+                if next.same_type(&TokenValue::Comma) {
+                    self.source.advance(); // consume comma
+                } else {
+                    break;
+                }
+            }
+        }
+        self.source.consume(&TokenValue::RightParen);
+        
+        // Parse return type
+        self.source.consume(&TokenValue::Arrow);
+        let return_type = self.parse_type()?;
+        
+        // Create function type
+        let func_type = LangType::Function {
+            params: params.clone(),
+            return_type: Box::new(return_type.clone()),
+        };
+        
+        // Reserve a spot for the function definition so recursive calls can find it
+        // We'll update this with the actual FuncDef after parsing the body
+        // We need to set the type now so function calls can check it
+        let func_placeholder_addr = self.target.add_with_type(
+            Expr::Unit, // Placeholder, will be replaced later
+            &func_type,
+        );
+        self.symbols.set(self.current_frame, &func_name, func_placeholder_addr);
+        
+        // Parse function body
+        self.source.consume(&TokenValue::LeftBrace);
+        
+        // Enter new scope for function body and add parameters
+        self.current_frame = self.symbols.enter_frame();
+        
+        // Add parameters to the new scope
+        for (param_name, param_type) in &params {
+            // Create a parameter expression (similar to Let but for parameters)
+            let param_addr = self.target.add_with_type(
+                Expr::Let(ExprRef(0), param_type.clone()), // We'll handle param values at runtime
+                param_type,
+            );
+            self.symbols.set(self.current_frame, param_name, param_addr);
+        }
+        
+        // The function is already in the parent scope, so recursive calls will find it
+        
+        let (body_addr, _body_type) = self.statement_list()?;
+        
+        // Exit function scope
+        self.current_frame = self.symbols.exit_frame();
+        self.source.consume(&TokenValue::RightBrace);
+        
+        // Now create the actual function definition and update the placeholder
+        let func_def = Expr::FuncDef(func_name.clone(), params, return_type, body_addr);
+        self.target.update_at(func_placeholder_addr, func_def, func_type.clone());
+        
+        // The function is already in the symbol table from earlier
+        let func_def_addr = func_placeholder_addr;
+        
+        Ok((func_def_addr, func_type))
+    }
+    
+    fn return_stmt(&mut self) -> CompileResult {
+        self.source.consume(&TokenValue::Return);
+        
+        // Check if there's a return value
+        let look_ahead = self.next_token();
+        let (return_addr, return_type) = if matches!(look_ahead.value(), TokenValue::SemiColon | TokenValue::RightBrace) {
+            // No return value
+            let addr = self.target.add_with_type(Expr::Return(None), &LangType::Unit);
+            (addr, LangType::Unit)
+        } else {
+            // Has return value
+            let (value_addr, value_type) = self.logical_expression()?;
+            let addr = self.target.add_with_type(
+                Expr::Return(Some(value_addr)),
+                &value_type,
+            );
+            (addr, value_type)
+        };
+        
+        Ok((return_addr, return_type))
+    }
+    
+    fn parse_type(&mut self) -> Result<LangType, CompilerError> {
+        let type_token = self.next_token();
+        let lang_type = match type_token.value() {
+            TokenValue::Ident(type_name) => {
+                self.source.advance();
+                match type_name.as_str() {
+                    "Int" => LangType::Integer,
+                    "Float" => LangType::Float,
+                    "Str" => LangType::String,
+                    "Bool" => LangType::Boolean,
+                    "Unit" => LangType::Unit,
+                    _ => {
+                        self.print_error(&format!("Unknown type '{}'", type_name), &type_token);
+                        std::process::exit(1);
+                    }
+                }
+            }
+            _ => {
+                self.print_error("Expected type name", &type_token);
+                std::process::exit(1);
+            }
+        };
+        Ok(lang_type)
     }
 
     fn expression_list(&mut self) -> CompileResult {
@@ -393,8 +627,13 @@ impl LanguageParser {
             }
         } else {
             let (rhs_addr, rhs_type) = self.simple_part(lhs_addr, &lhs_type)?;
-            let simple_part_type = LangType::type_of_expression_parts(&lhs_type, &rhs_type);
-            Ok((rhs_addr, simple_part_type))
+            // If simple_part returns the same address, no operation was performed
+            if rhs_addr == lhs_addr {
+                Ok((rhs_addr, rhs_type))
+            } else {
+                let simple_part_type = LangType::type_of_expression_parts(&lhs_type, &rhs_type);
+                Ok((rhs_addr, simple_part_type))
+            }
         }
     }
 
@@ -402,8 +641,14 @@ impl LanguageParser {
         let (lhs_addr, lhs_type) = self.factor()?;
         // Multiply by the term part
         let (rhs_addr, rhs_type) = self.term_part(lhs_addr, &lhs_type)?;
-        let term_type = LangType::type_of_expression_parts(&lhs_type, &rhs_type);
-        Ok((rhs_addr, term_type))
+        // If there was no multiplication operation, rhs_type is the same as lhs_type
+        // so we should just return it, not try to combine types
+        if rhs_addr == lhs_addr {
+            Ok((rhs_addr, rhs_type))
+        } else {
+            let term_type = LangType::type_of_expression_parts(&lhs_type, &rhs_type);
+            Ok((rhs_addr, term_type))
+        }
     }
 
     fn term_part(&mut self, lhs_addr: ExprRef, last_factor_type: &LangType) -> CompileResult {
@@ -503,18 +748,81 @@ impl LanguageParser {
                 Ok((expr_addr, LangType::Boolean))
             }
             TokenValue::Ident(name) => {
-                let ste = self.symbols.get(self.current_frame, name);
-                if let Some(value_storage) = ste {
-                    let declared_type = self.target.get_type(*value_storage);
-                    let _call_addr = self
-                        .target
-                        .add_with_type(Expr::Call(*value_storage), &declared_type);
-                    self.source.advance();
-                    Ok((*value_storage, declared_type))
+                self.source.advance(); // consume the identifier
+                
+                // Check if this is a function call (followed by '(')
+                let next = self.next_token();
+                if next.same_type(&TokenValue::LeftParen) {
+                    // This is a function call
+                    self.source.consume(&TokenValue::LeftParen);
+                    
+                    let mut args = Vec::new();
+                    
+                    let next_token = self.next_token();
+                    if !next_token.same_type(&TokenValue::RightParen) {
+                        loop {
+                            // Parse argument name
+                            let arg_name_token = self.next_token();
+                            let arg_name = if let TokenValue::Ident(name) = arg_name_token.value() {
+                                self.source.advance();
+                                name.clone()
+                            } else {
+                                self.print_error("Expected argument name", &arg_name_token);
+                                std::process::exit(1);
+                            };
+                            
+                            // Parse colon and value
+                            self.source.consume(&TokenValue::Colon);
+                            let (arg_value_addr, _arg_type) = self.logical_expression()?;
+                            args.push((arg_name, arg_value_addr));
+                            
+                            // Check for comma or end of args
+                            let next = self.next_token();
+                            if next.same_type(&TokenValue::Comma) {
+                                self.source.advance(); // consume comma
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.source.consume(&TokenValue::RightParen);
+                    
+                    // Look up function to get its type
+                    let func_symbol = self.symbols.get(self.current_frame, name);
+                    let return_type = if let Some(func_addr) = func_symbol {
+                        let func_type = self.target.get_type(*func_addr);
+                        if let LangType::Function { return_type, .. } = func_type {
+                            *return_type
+                        } else {
+                            self.print_error(&format!("'{}' is not a function", name), &look_ahead);
+                            std::process::exit(1);
+                        }
+                    } else {
+                        self.print_error(&format!("Undefined function '{}'", name), &look_ahead);
+                        std::process::exit(1);
+                    };
+                    
+                    // Create function call expression
+                    let call_addr = self.target.add_with_type(
+                        Expr::FuncCall(name.to_string(), args),
+                        &return_type,
+                    );
+                    
+                    Ok((call_addr, return_type))
                 } else {
-                    let msg = format!("Undeclared identifier '{}'", name);
-                    self.print_error(&msg, &look_ahead);
-                    std::process::exit(1);
+                    // This is a variable reference
+                    let ste = self.symbols.get(self.current_frame, name);
+                    if let Some(value_storage) = ste {
+                        let declared_type = self.target.get_type(*value_storage);
+                        let call_addr = self
+                            .target
+                            .add_with_type(Expr::Call(*value_storage), &declared_type);
+                        Ok((call_addr, declared_type))
+                    } else {
+                        let msg = format!("Undeclared identifier '{}'", name);
+                        self.print_error(&msg, &look_ahead);
+                        std::process::exit(1);
+                    }
                 }
             }
             TokenValue::LeftParen => {

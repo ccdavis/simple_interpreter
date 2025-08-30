@@ -16,7 +16,10 @@ pub enum Expr {
     If(ExprRef, ExprRef, Option<ExprRef>),
     Let(ExprRef, LangType), // value,type
     Assign(ExprRef, ExprRef),
-    Call(ExprRef), // anything labeled in the source with a name
+    Call(ExprRef), // variable reference to function
+    FuncCall(String, Vec<(String, ExprRef)>), // function name, named arguments
+    FuncDef(String, Vec<(String, LangType)>, LangType, ExprRef), // name, params, return type, body
+    Return(Option<ExprRef>), // optional return value
     LiteralInt(i64),
     LiteralFloat(f64),
     LiteralString(String),
@@ -102,6 +105,15 @@ impl ExpressionPool {
             println!("Update {}  {:?}", expr_ref.0, &expr)
         }
         self.exprs[expr_ref.0 as usize] = expr
+    }
+
+    /// Update an expression at a specific address with type
+    pub fn update_at(&mut self, expr_ref: ExprRef, expr: Expr, expr_type: LangType) {
+        if EXPR_DEBUG {
+            println!("Update {}  {:?} with type {:?}", expr_ref.0, &expr, &expr_type)
+        }
+        self.exprs[expr_ref.0 as usize] = expr;
+        self.types[expr_ref.0 as usize] = expr_type;
     }
 
     pub fn get_type(&self, expr_ref: ExprRef) -> LangType {

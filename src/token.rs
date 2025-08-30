@@ -36,6 +36,9 @@ pub enum TokenValue {
     Let,
     Assign,
     For,
+    Func,
+    Return,
+    Arrow,
 
     // Symbols
     LeftParen,
@@ -59,6 +62,8 @@ static RESERVED_WORDS: &[TokenValue] = &[
     TokenValue::Let,
     TokenValue::Else,
     TokenValue::For,
+    TokenValue::Func,
+    TokenValue::Return,
 ];
 
 pub fn reserved_words_lookup() -> HashMap<String, TokenValue> {
@@ -114,6 +119,9 @@ impl fmt::Display for TokenValue {
             Self::Let => write!(f, "let"),
             Self::Assign => write!(f, ":="),
             Self::For => write!(f, "for"),
+            Self::Func => write!(f, "func"),
+            Self::Return => write!(f, "return"),
+            Self::Arrow => write!(f, "->"),
             Self::LeftParen => write!(f, "("),
             Self::RightParen => write!(f, ")"),
             Self::SemiColon => write!(f, ";"),

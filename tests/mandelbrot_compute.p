@@ -11,6 +11,7 @@ let x_step := (x_max - x_min) / x_resolution;
 let y_step := (y_max - y_min) / y_resolution;
 
 let total := 0;
+let checksum := 0;
 
 let y := y_min;
 for (y < y_max) {
@@ -34,8 +35,10 @@ for (y < y_max) {
         };
         if (escaped) {
             total := total + k;
+            checksum := checksum + k;
         } else {
             total := total + max_iterations;
+            checksum := checksum + max_iterations;
         };
         x := x + x_step;
     };
@@ -43,3 +46,4 @@ for (y < y_max) {
 };
 
 output total
+output checksum

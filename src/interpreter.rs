@@ -1,6 +1,7 @@
 use super::expression::{Expr, ExprRef, ExpressionPool};
 use super::types::LangType;
 use std::collections::HashMap;
+use std::time::Instant;
 use super::token::{CompareOp, LogicalOp, Op};
 
 use std::fmt;
@@ -213,6 +214,9 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
     }
 
     let (value_template, function_table) = build_tables(pool);
+    let profile_enabled = std::env::var_os("PROFILE_RUN").is_some();
+    let mut counts = [0u64; 13];
+    let start_time = Instant::now();
     let mut free_values: Vec<Vec<Value>> = Vec::new();
 
     let mut frames: Vec<Frame> = vec![Frame {
@@ -256,13 +260,24 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
         let mut next_ip = frame.ip + 1;
 
         let result = match expr {
-            Expr::Unit | Expr::BlockStart | Expr::BlockEnd => Value::None,
+            Expr::Unit | Expr::BlockStart | Expr::BlockEnd => {
+                if profile_enabled {
+                    counts[0] += 1;
+                }
+                Value::None
+            }
             Expr::Output(value_addr) => {
+                if profile_enabled {
+                    counts[1] += 1;
+                }
                 let value = &frame.values[value_addr.0 as usize];
                 println!("{}", value);
                 value.clone()
             }
             Expr::Binary(op, lhs, rhs) => {
+                if profile_enabled {
+                    counts[2] += 1;
+                }
                 let lhs = &frame.values[lhs.0 as usize];
                 let rhs = &frame.values[rhs.0 as usize];
                 match op {
@@ -273,6 +288,9 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
                 }
             }
             Expr::Compare(op, lhs, rhs) => {
+                if profile_enabled {
+                    counts[3] += 1;
+                }
                 let lhs = &frame.values[lhs.0 as usize];
                 let rhs = &frame.values[rhs.0 as usize];
                 match op {
@@ -285,6 +303,9 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
                 }
             }
             Expr::Logical(logical_op, lhs, rhs) => {
+                if profile_enabled {
+                    counts[4] += 1;
+                }
                 let lhs_value = &frame.values[lhs.0 as usize];
                 let rhs_value = &frame.values[rhs.0 as usize];
                 if let (Value::Bool(l), Value::Bool(r)) = (lhs_value, rhs_value) {
@@ -307,8 +328,16 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
             Expr::LiteralFloat(f) => Value::Flt(*f),
             Expr::LiteralString(s) => Value::Str(s.clone()),
             Expr::LiteralBool(b) => Value::Bool(*b),
-            Expr::Bind { value, .. } => frame.values[value.0 as usize].clone(),
+            Expr::Bind { value, .. } => {
+                if profile_enabled {
+                    counts[5] += 1;
+                }
+                frame.values[value.0 as usize].clone()
+            }
             Expr::Assign { target, value } => {
+                if profile_enabled {
+                    counts[6] += 1;
+                }
                 frame.values[target.0 as usize] = frame.values[value.0 as usize].clone();
                 Value::None
             }
@@ -319,6 +348,9 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
                 .map(|f| Value::Function(f.clone()))
                 .unwrap_or(Value::None),
             Expr::Call { function, args } => {
+                if profile_enabled {
+                    counts[7] += 1;
+                }
                 let func_val = match &frame.values[function.0 as usize] {
                     Value::Function(f) => f.clone(),
                     Value::None => function_table[function.0 as usize]
@@ -370,6 +402,9 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
                 }
             }
             Expr::Return { value } => {
+                if profile_enabled {
+                    counts[8] += 1;
+                }
                 let return_value = if let Some(v) = value {
                     frame.values[v.0 as usize].clone()
                 } else {
@@ -390,11 +425,17 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
                 continue;
             }
             Expr::Jump { target } => {
+                if profile_enabled {
+                    counts[9] += 1;
+                }
                 next_ip = target.0 as usize;
                 Value::None
             }
             Expr::JumpIfFalse { cond, target } => match &frame.values[cond.0 as usize] {
                 Value::Bool(false) => {
+                    if profile_enabled {
+                        counts[10] += 1;
+                    }
                     next_ip = target.0 as usize;
                     Value::Bool(false)
                 }
@@ -408,6 +449,25 @@ pub fn run(pool: &ExpressionPool, _root: ExprRef) -> Value {
             last_value = result;
         }
         frame.ip = next_ip;
+    }
+
+    if profile_enabled {
+        let elapsed = start_time.elapsed();
+        println!(
+            "PROFILE: elapsed_ms={} counts={{noop/block:{}, output:{}, binary:{}, compare:{}, logical:{}, bind:{}, assign:{}, call:{}, ret:{}, jump:{}, jz:{}}}",
+            elapsed.as_secs_f64() * 1000.0,
+            counts[0],
+            counts[1],
+            counts[2],
+            counts[3],
+            counts[4],
+            counts[5],
+            counts[6],
+            counts[7],
+            counts[8],
+            counts[9],
+            counts[10],
+        );
     }
 
     last_value

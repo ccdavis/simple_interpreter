@@ -50,7 +50,12 @@ impl Value {
             (Value::Flt(i), Value::Int(j)) => Value::Flt(*i + (*j as f64)),
             (Value::Int(i), Value::Flt(j)) => Value::Flt(*i as f64 + *j),
             (Value::Flt(i), Value::Flt(j)) => Value::Flt(*i + *j),
-            (Value::Str(ref s), Value::Str(ref t)) => Value::Str(s.to_owned() + t),
+            (Value::Str(ref s), Value::Str(ref t)) => {
+                let mut out = String::with_capacity(s.len() + t.len());
+                out.push_str(s);
+                out.push_str(t);
+                Value::Str(out)
+            }
             _ => panic!("Invalid operands for '+'"),
         }
     }

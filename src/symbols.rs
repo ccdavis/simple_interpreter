@@ -3,41 +3,38 @@ use std::collections::HashMap;
 
 #[derive(Clone, Debug)]
 pub struct SymbolTable(Vec<HashMap<String, ExprRef>>);
-const SYM_DEBUG: bool = true;
+const SYM_DEBUG: bool = false;
 
 impl SymbolTable {
-    pub fn current_frame(&self) -> usize {
-        self.0.len()
-    }
-    pub fn default() -> Self {
+    pub fn new() -> Self {
         SymbolTable(vec![HashMap::new()])
     }
 
-    pub fn get(&self, frame: usize, name: &str) -> Option<&ExprRef> {
-        self.0[frame].get(name)
+    pub fn resolve(&self, name: &str) -> Option<ExprRef> {
+        for frame in self.0.iter().rev() {
+            if let Some(v) = frame.get(name) {
+                return Some(*v);
+            }
+        }
+        None
     }
 
-    pub fn set(&mut self, frame: usize, name: &str, value: ExprRef) {
-        if self.0.len() <= frame {
-            // This should never happen in a properly designed parser.
-            panic!(
-                "Symbol scope not created. Internal error adding {} on frame {}",
-                name, frame
-            );
+    pub fn bind(&mut self, name: &str, value: ExprRef) {
+        if let Some(frame) = self.0.last_mut() {
+            if SYM_DEBUG {
+                println!("Symbol '{}' assigned '{:?}'", name, value);
+            }
+            frame.insert(name.to_string(), value);
+        } else {
+            panic!("No scope available to bind '{}'", name);
         }
-        if SYM_DEBUG {
-            println!("Symbol '{}' assigned '{:?}'", name, value);
-        }
-        self.0[frame].insert(name.to_string(), value);
     }
 
-    pub fn enter_frame(&mut self) -> usize {
+    pub fn push_scope(&mut self) {
         self.0.push(HashMap::new());
-        self.0.len() - 1
     }
 
-    pub fn exit_frame(&mut self) -> usize {
+    pub fn pop_scope(&mut self) {
         self.0.pop();
-        self.0.len() - 1
     }
 }

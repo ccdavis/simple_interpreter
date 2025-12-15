@@ -1,28 +1,57 @@
-use super::debug;
-use super::token::{CompareOp, LogicalOp, Op, Token};
+use super::token::{CompareOp, LogicalOp, Op};
 use super::types::LangType;
 
 const EXPR_DEBUG: bool = false;
 
 #[derive(Clone, Debug, PartialEq)]
+pub struct FunctionParam {
+    pub name: String,
+    pub binding: ExprRef,
+    pub ty: LangType,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
+    BlockStart,
+    BlockEnd,
+    Bind {
+        name: String,
+        value: ExprRef,
+        ty: LangType,
+    },
+    Assign {
+        target: ExprRef,
+        value: ExprRef,
+    },
     Binary(Op, ExprRef, ExprRef),
     Compare(CompareOp, ExprRef, ExprRef),
     Logical(LogicalOp, ExprRef, ExprRef),
-    Output(ExprRef, LangType),
-    StmtList(ExprRef, ExprRef), // start addr and end addr useful for looping
-    // To interpret or compile 'If' remember to increment the then_addr by 1and jump there
-    // to keep evaluating and return from else_addr.
-    If(ExprRef, ExprRef, Option<ExprRef>),
-    Let(ExprRef, LangType), // value,type
-    Assign(ExprRef, ExprRef),
-    Call(ExprRef), // anything labeled in the source with a name
+    Output(ExprRef),
+    Function {
+        name: String,
+        params: Vec<FunctionParam>,
+        entry: ExprRef,
+        end: ExprRef,
+        return_type: LangType,
+    },
+    Call {
+        function: ExprRef,
+        args: Vec<(String, ExprRef)>,
+    },
+    Return {
+        value: Option<ExprRef>,
+    },
+    Jump {
+        target: ExprRef,
+    },
+    JumpIfFalse {
+        cond: ExprRef,
+        target: ExprRef,
+    },
     LiteralInt(i64),
     LiteralFloat(f64),
     LiteralString(String),
     LiteralBool(bool),
-    For(ExprRef, ExprRef),
-    Type(LangType),
     Unit,
 }
 
@@ -39,8 +68,6 @@ pub struct ExpressionPool {
     // Indexed by ExprRef
     pub exprs: Vec<Expr>,
     pub types: Vec<LangType>,
-    // Use a token to hold the location of a language part for error reporting
-    index_to_source: Vec<Token>,
 }
 
 impl ExpressionPool {
@@ -52,7 +79,6 @@ impl ExpressionPool {
         Self {
             exprs: Vec::with_capacity(100_000),
             types: Vec::with_capacity(100_000),
-            index_to_source: Vec::with_capacity(100_000),
         }
     }
 
@@ -110,12 +136,5 @@ impl ExpressionPool {
 
     pub fn last_exprref(&self) -> ExprRef {
         ExprRef((self.size() - 1).try_into().expect("Can't get ExprRef"))
-    }
-
-    pub fn last_two_exprref(&self) -> (ExprRef, ExprRef) {
-        (
-            ExprRef((self.size() - 2).try_into().expect("Can't get ExprRef")),
-            ExprRef((self.size() - 1).try_into().expect("Can't get ExprRef")),
-        )
     }
 }

@@ -10,7 +10,7 @@ pub mod types;
 
 use compiler::LanguageParser;
 
-pub fn debug(level: usize) -> bool {
+pub fn debug(_level: usize) -> bool {
     true
 }
 

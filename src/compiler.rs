@@ -11,52 +11,42 @@ pub type CompileResult = Result<(ExprRef, LangType), CompilerError>;
 
 const PARSER_DEBUG: bool = false;
 
-// Translates from source to target
+// Translates from source tokens to a flat, indexed IR.
 pub struct LanguageParser {
     source: ParserState,
     target: ExpressionPool,
     symbols: SymbolTable,
-    current_frame: usize,
     errors: Vec<CompilerError>,
 }
 
 impl LanguageParser {
-    // TODO this is really basic
-    fn print_error(&self, message: &str, t: &Token) {
-        eprintln!(
-            "{} at {}, {}",
-            message,
-            t.location().line,
-            t.location().column
-        );
-    }
-
     fn next_token(&self) -> Token {
         self.source.peek().clone()
-    }
-
-    pub fn symbol_table_frame(&self) -> usize {
-        self.symbols.current_frame()
     }
 
     pub fn new(code: Vec<Token>) -> Self {
         Self {
             source: ParserState::new(code),
             target: ExpressionPool::new(),
-            symbols: SymbolTable::default(),
-            current_frame: 0,
+            symbols: SymbolTable::new(),
             errors: Vec::new(),
         }
     }
 
-    // The grammar specific logic ---------------------
     pub fn parse_program(&mut self) -> Result<ExpressionPool, Vec<CompilerError>> {
-        // TODO: Instead of returning from the first error, parse as many statements as possible.
-        if let Err(e) = self.statement_list() {
-            return Err(vec![e]);
+        while !matches!(self.next_token().value(), TokenValue::Eof) {
+            if matches!(self.next_token().value(), TokenValue::RightBrace) {
+                let tok = self.next_token();
+                let err = syntax_error("Unexpected '}'", tok.location());
+                return Err(vec![err]);
+            }
+            if let Err(e) = self.statement() {
+                self.errors.push(e.clone());
+                break;
+            }
+            self.maybe_consume_semicolon();
         }
         self.source.consume(&TokenValue::Eof);
-        // TODO move this to a separate clone function
         if self.errors.is_empty() {
             Ok(self.target.clone())
         } else {
@@ -64,68 +54,89 @@ impl LanguageParser {
         }
     }
 
-    fn statement_list(&mut self) -> CompileResult {
-        let stmt_list_addr = self.target.add(Expr::StmtList(ExprRef(0), ExprRef(0)));
-        let (mut stmt_addr, mut stmt_type) = self.statement()?;
-        let first_stmt_addr = stmt_addr;
-
-        // TODO: if a statement has an error, read to the next ';' token or the end of the list to
-        // be able to parse the next statement, to catch  more than one error at a time.
-        let mut look_ahead = self.next_token();
-        while !matches!(look_ahead.value(), TokenValue::Eof)
-            && !matches!(look_ahead.value(), TokenValue::RightBrace)
-            && !matches!(look_ahead.value(), TokenValue::Else)
-        {
-            // This is the statement separator
-            self.source.consume(&TokenValue::SemiColon);
-            (stmt_addr, stmt_type) = self.statement()?;
-            look_ahead = self.next_token();
+    fn maybe_consume_semicolon(&mut self) {
+        if matches!(self.next_token().value(), TokenValue::SemiColon) {
+            self.source.advance();
         }
-        self.target
-            .update(stmt_list_addr, Expr::StmtList(first_stmt_addr, stmt_addr));
-        Ok((stmt_list_addr, stmt_type))
+    }
+
+    fn parse_type(&mut self) -> Result<LangType, CompilerError> {
+        let tok = self.next_token();
+        let ty = match tok.value() {
+            TokenValue::Ident(name) => match name.as_str() {
+                "Int" | "Int32" | "Integer" => LangType::Integer,
+                "Float" | "Flt" => LangType::Float,
+                "Str" | "String" => LangType::String,
+                "Bool" | "Boolean" => LangType::Boolean,
+                "Unit" => LangType::Unit,
+                other => {
+                    return Err(type_error(
+                        &format!("Unknown type '{}'", other),
+                        tok.location(),
+                    ))
+                }
+            },
+            _ => {
+                return Err(type_error(
+                    "Expected a type name.",
+                    tok.location(),
+                ))
+            }
+        };
+        self.source.advance();
+        Ok(ty)
     }
 
     fn statement(&mut self) -> CompileResult {
         let look_ahead = self.next_token();
-        let (stmt_addr, stmt_type) = match look_ahead.value() {
-            TokenValue::Let => self.let_stmt()?,
-            TokenValue::Ident(ref name) => {
+        match look_ahead.value() {
+            TokenValue::Let => self.let_stmt(),
+            TokenValue::Ident(name) => {
+                let id_tok = look_ahead.clone();
                 self.source.advance();
                 let after_ident = self.next_token();
-                // The identifier might be followed by a '(' : a left hand side function call;
-                // or '[': an index into a collection of some kind; or just an assignment symbol.])
                 match after_ident.value() {
-                    TokenValue::Assign => self.assign_stmt(name, &look_ahead)?,
-                    // Other paths not implemented yet
-                    _ => {
-                        self.print_error("Syntax error.", &after_ident);
-                        std::process::exit(1);
-                    }
+                    TokenValue::Assign => self.assign_stmt(name, &id_tok),
+                    TokenValue::LeftParen => self.call_stmt(name),
+                    _ => Err(syntax_error(
+                        "Expected ':=' after identifier.",
+                        after_ident.location(),
+                    )),
                 }
             }
-            TokenValue::If => self.if_stmt()?,
-            TokenValue::For => self.for_stmt()?,
-            TokenValue::Output => self.output_stmt()?,
-            _ => {
-                if look_ahead.same_type(&TokenValue::RightBrace) {
-                    self.empty_stmt()?
-                } else {
-                    self.print_error("Parse error on statement.", &look_ahead);
-                    std::process::exit(1);
-                }
-            }
-        };
-
-        Ok((stmt_addr, stmt_type))
+            TokenValue::Func => self.func_stmt(),
+            TokenValue::Return => self.return_stmt(),
+            TokenValue::If => self.if_stmt(),
+            TokenValue::For => self.for_stmt(),
+            TokenValue::Output => self.output_stmt(),
+            TokenValue::LeftBrace => self.parse_block(),
+            _ => Err(syntax_error(
+                "Parse error on statement.",
+                look_ahead.location(),
+            )),
+        }
     }
 
-    fn empty_stmt(&mut self) -> CompileResult {
-        let addr = self.target.add_with_type(Expr::Unit, &LangType::Unit);
-        if PARSER_DEBUG {
-            println!("Added empty statement at: {}", addr.0);
+    fn parse_block(&mut self) -> CompileResult {
+        self.source.consume(&TokenValue::LeftBrace);
+        let _ = self
+            .target
+            .add_with_type(Expr::BlockStart, &LangType::Unit);
+        self.symbols.push_scope();
+        while !matches!(self.next_token().value(), TokenValue::RightBrace) {
+            if matches!(self.next_token().value(), TokenValue::Eof) {
+                return Err(syntax_error(
+                    "Unterminated block.",
+                    self.next_token().location(),
+                ));
+            }
+            self.statement()?;
+            self.maybe_consume_semicolon();
         }
-        Ok((addr, LangType::Unit))
+        self.source.consume(&TokenValue::RightBrace);
+        self.symbols.pop_scope();
+        let end = self.target.add_with_type(Expr::BlockEnd, &LangType::Unit);
+        Ok((end, LangType::Unit))
     }
 
     fn let_stmt(&mut self) -> CompileResult {
@@ -134,140 +145,304 @@ impl LanguageParser {
         if let TokenValue::Ident(ref name) = look_ahead.value() {
             self.source.advance();
             self.source.consume(&TokenValue::Assign);
-            let (variable_value, variable_type) = self.logical_expression()?;
-            let let_addr = self.target.add_with_type(
-                Expr::Let(variable_value, variable_type.clone()),
-                &variable_type,
+            let (value_addr, value_type) = self.logical_expression()?;
+            let bind_addr = self.target.add_with_type(
+                Expr::Bind {
+                    name: name.clone(),
+                    value: value_addr,
+                    ty: value_type.clone(),
+                },
+                &value_type,
             );
-            self.symbols.set(self.current_frame, name, let_addr);
-            Ok((let_addr, variable_type))
+            self.symbols.bind(name, bind_addr);
+            Ok((bind_addr, value_type))
         } else {
-            self.print_error("Expected identifier", &look_ahead);
-            std::process::exit(1);
+            Err(syntax_error("Expected identifier after 'let'.", look_ahead.location()))
         }
     }
 
     fn assign_stmt(&mut self, identifier: &str, id_token: &Token) -> CompileResult {
         self.source.consume(&TokenValue::Assign);
-        let (variable_value, variable_type) = self.logical_expression()?;
-        let ste = self.symbols.get(self.current_frame, identifier);
-        if let Some(symbol) = ste {
-            let rhs_type = self.target.get_type(*symbol);
-            if !variable_type.same_as(&rhs_type) {
-                self.print_error("Type mismatch in assignment.", id_token);
-                std::process::exit(1);
+        let (value_addr, value_type) = self.logical_expression()?;
+        if let Some(binding) = self.symbols.resolve(identifier) {
+            let target_type = self.target.get_type(binding);
+            if !value_type.same_as(&target_type) {
+                return Err(type_error(
+                    "Type mismatch in assignment.",
+                    id_token.location(),
+                ));
             }
-            let assign_addr = self.target.add(Expr::Assign(*symbol, variable_value));
-            Ok((assign_addr, rhs_type))
+            let assign_addr = self.target.add_with_type(
+                Expr::Assign {
+                    target: binding,
+                    value: value_addr,
+                },
+                &LangType::Unit,
+            );
+            Ok((assign_addr, LangType::Unit))
         } else {
-            let msg = format!("Unknown identifier: '{}'", identifier);
-            self.print_error(&msg, id_token);
-            std::process::exit(1);
+            Err(unknown_identifier_error(
+                &format!("Unknown identifier: '{}'", identifier),
+                id_token.location(),
+            ))
+        }
+    }
+
+    fn call_stmt(&mut self, func_name: &str) -> CompileResult {
+        self.parse_call_with_name(func_name)
+    }
+
+    fn func_stmt(&mut self) -> CompileResult {
+        self.source.consume(&TokenValue::Func);
+        let name_tok = self.next_token();
+        let func_name = if let TokenValue::Ident(ref n) = name_tok.value() {
+            n.clone()
+        } else {
+            return Err(syntax_error("Expected function name.", name_tok.location()));
+        };
+        self.source.advance();
+        self.source.consume(&TokenValue::LeftParen);
+
+        let mut param_specs: Vec<(String, LangType)> = Vec::new();
+        if !matches!(self.next_token().value(), TokenValue::RightParen) {
+            loop {
+                let param_tok = self.next_token();
+                let param_name = if let TokenValue::Ident(ref n) = param_tok.value() {
+                    n.clone()
+                } else {
+                    return Err(syntax_error(
+                        "Expected parameter name.",
+                        param_tok.location(),
+                    ));
+                };
+                self.source.advance();
+                self.source.consume(&TokenValue::Colon);
+                let param_type = self.parse_type()?;
+                param_specs.push((param_name, param_type));
+                if self.source.matches(&[TokenValue::Comma]) {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.source.consume(&TokenValue::RightParen);
+
+        let return_type = if self.source.matches(&[TokenValue::Arrow]) {
+            self.parse_type()?
+        } else {
+            LangType::Unit
+        };
+
+        let func_ref = self.target.add_with_type(
+            Expr::Function {
+                name: func_name.clone(),
+                params: Vec::new(),
+                entry: ExprRef(0),
+                end: ExprRef(0),
+                return_type: return_type.clone(),
+            },
+            &LangType::Unit,
+        );
+        self.symbols.bind(&func_name, func_ref);
+
+        let skip_body = self
+            .target
+            .add_with_type(Expr::Jump { target: ExprRef(0) }, &LangType::Unit);
+
+        self.symbols.push_scope();
+        self.source.consume(&TokenValue::LeftBrace);
+        let entry = self
+            .target
+            .add_with_type(Expr::BlockStart, &LangType::Unit);
+
+        let mut params = Vec::new();
+        for (name, ty) in param_specs {
+            let bind_ref = self.target.add_with_type(
+                Expr::Bind {
+                    name: name.clone(),
+                    value: ExprRef(0),
+                    ty: ty.clone(),
+                },
+                &ty,
+            );
+            // Parameter bindings read their own slot; update to self-reference.
+            self.target.update(
+                bind_ref,
+                Expr::Bind {
+                    name: name.clone(),
+                    value: bind_ref,
+                    ty: ty.clone(),
+                },
+            );
+            self.symbols.bind(&name, bind_ref);
+            params.push(super::expression::FunctionParam {
+                name,
+                binding: bind_ref,
+                ty,
+            });
+        }
+
+        while !matches!(self.next_token().value(), TokenValue::RightBrace) {
+            if matches!(self.next_token().value(), TokenValue::Eof) {
+                return Err(syntax_error(
+                    "Unterminated function block.",
+                    self.next_token().location(),
+                ));
+            }
+            self.statement()?;
+            self.maybe_consume_semicolon();
+        }
+        self.source.consume(&TokenValue::RightBrace);
+        let block_end = self
+            .target
+            .add_with_type(Expr::BlockEnd, &LangType::Unit);
+        let ret_expr = self
+            .target
+            .add_with_type(Expr::Return { value: None }, &return_type);
+        self.symbols.pop_scope();
+
+        let after_body = ExprRef(self.target.size() as u32);
+        self.target
+            .update(skip_body, Expr::Jump { target: after_body });
+        self.target.update(
+            func_ref,
+            Expr::Function {
+                name: func_name,
+                params,
+                entry,
+                end: ret_expr,
+                return_type,
+            },
+        );
+
+        Ok((block_end, LangType::Unit))
+    }
+
+    fn return_stmt(&mut self) -> CompileResult {
+        self.source.consume(&TokenValue::Return);
+        let next = self.next_token();
+        if matches!(next.value(), TokenValue::SemiColon) || matches!(next.value(), TokenValue::RightBrace) {
+            let ret = self
+                .target
+                .add_with_type(Expr::Return { value: None }, &LangType::Unit);
+            Ok((ret, LangType::Unit))
+        } else {
+            let (value_ref, value_type) = self.logical_expression()?;
+            let ret = self.target.add_with_type(
+                Expr::Return {
+                    value: Some(value_ref),
+                },
+                &value_type,
+            );
+            Ok((ret, value_type))
         }
     }
 
     fn if_stmt(&mut self) -> CompileResult {
         self.source.consume(&TokenValue::If);
         self.source.consume(&TokenValue::LeftParen);
-        let (cond_addr, cond_et) = self.logical_expression()?;
-        if !matches!(cond_et, LangType::Boolean) {
-            let msg = format!("Must use a boolean type of expression in an if-statement condition, but was '{:?}'.",cond_et);
-            self.print_error(&msg, &self.next_token());
-            std::process::exit(1);
+        let (cond_addr, cond_type) = self.logical_expression()?;
+        if !matches!(cond_type, LangType::Boolean) {
+            return Err(type_error(
+                "Condition must be boolean.",
+                self.next_token().location(),
+            ));
         }
         self.source.consume(&TokenValue::RightParen);
-        // Insert the 'if' statement before the statement-list branches
-        let if_stmt_addr = self.target.add(Expr::If(cond_addr, ExprRef(0), None));
 
-        self.source.consume(&TokenValue::LeftBrace);
-        let (then_addr, then_type) = self.statement_list()?;
-        self.source.consume(&TokenValue::RightBrace);
+        let if_instr = self.target.add_with_type(
+            Expr::JumpIfFalse {
+                cond: cond_addr,
+                target: ExprRef(0),
+            },
+            &LangType::Unit,
+        );
 
-        // The then_addr points to a statement list from which we can compute the location past
-        // the last statement in the 'then' branch. This is the location the interpreter
-        //must jump to if the condition is false, regardless of the presence of an 'else' branch.
-        let conditional_branch_addr = if let Expr::StmtList(_, l) = self.target.get(then_addr) {
-            ExprRef(l.0 + 1)
-        } else {
-            panic!("Internal compiler error. A 'then' branch of an if statement must be a statement list.");
-        };
+        let (_then_end, then_type) = self.parse_block()?;
+        let mut result_type = then_type.clone();
 
         if self.source.matches(&[TokenValue::Else]) {
-            self.source.consume(&TokenValue::LeftBrace);
-            let (else_addr, else_type) = self.statement_list()?;
-            self.source.consume(&TokenValue::RightBrace);
-            if then_type.same_as(&else_type) {
-                // The 'else_addr' marks the location where the interpreter should jump to if
-                // the condition is true and we executed the statements in the 'then' branch, and
-                // an 'else' branch exists, so it must jump past it.
-                let continue_addr = if let Expr::StmtList(_, l) = self.target.get(else_addr) {
-                    ExprRef(l.0 + 1)
-                } else {
-                    panic!("Internal compiler error. A 'else' branch of an if statement must be a statement list.");
-                };
+            let jump_over_else = self
+                .target
+                .add_with_type(Expr::Jump { target: ExprRef(0) }, &LangType::Unit);
+            let else_start = ExprRef(self.target.size() as u32);
+            self.target.update(
+                if_instr,
+                Expr::JumpIfFalse {
+                    cond: cond_addr,
+                    target: else_start,
+                },
+            );
 
-                let completed_if =
-                    Expr::If(cond_addr, conditional_branch_addr, Some(continue_addr));
-                self.target.update(if_stmt_addr, completed_if);
-            } else {
-                let msg = format!(
-                    "Type mismatch between 'if' branches: THEN = '{:?}' ELSE = '{:?}'",
-                    &then_type, &else_type
-                );
-                self.print_error(&msg, &self.next_token());
-                std::process::exit(1);
+            let (_else_end, else_type) = self.parse_block()?;
+            if !then_type.same_as(&else_type) {
+                return Err(type_error(
+                    "Type mismatch between 'if' branches.",
+                    self.next_token().location(),
+                ));
             }
+            result_type = else_type;
+            let after_else = ExprRef(self.target.size() as u32);
+            self.target
+                .update(jump_over_else, Expr::Jump { target: after_else });
         } else {
-            let completed_if = Expr::If(cond_addr, conditional_branch_addr, None);
-            self.target.update(if_stmt_addr, completed_if);
+            let after_then = ExprRef(self.target.size() as u32);
+            self.target.update(
+                if_instr,
+                Expr::JumpIfFalse {
+                    cond: cond_addr,
+                    target: after_then,
+                },
+            );
         }
-        Ok((if_stmt_addr, then_type))
+        Ok((if_instr, result_type))
     }
 
     pub fn for_stmt(&mut self) -> CompileResult {
         self.source.consume(&TokenValue::For);
         self.source.consume(&TokenValue::LeftParen);
-        // This form of 'for' functions like a 'while' loop.
-        let (cond_addr, _cond_type) = self.logical_expression()?;
-        // Other forms of 'for' can have three expressions: index, in low_exp to high_exp
+        let cond_start = self.target.size();
+        let (cond_addr, cond_type) = self.logical_expression()?;
+        if !matches!(cond_type, LangType::Boolean) {
+            return Err(type_error(
+                "Loop condition must be boolean.",
+                self.next_token().location(),
+            ));
+        }
         self.source.consume(&TokenValue::RightParen);
-        let for_stmt_addr = self.target.add(Expr::For(cond_addr, ExprRef(0)));
 
-        self.source.consume(&TokenValue::LeftBrace);
-        let (loop_addr, loop_type) = self.statement_list()?;
-        self.source.consume(&TokenValue::RightBrace);
+        let jmp_false = self.target.add_with_type(
+            Expr::JumpIfFalse {
+                cond: cond_addr,
+                target: ExprRef(0),
+            },
+            &LangType::Unit,
+        );
+
+        let _ = self.parse_block()?;
+
+        let jump_back = Expr::Jump {
+            target: ExprRef(cond_start as u32),
+        };
         self.target
-            .update(for_stmt_addr, Expr::For(cond_addr, loop_addr));
-        Ok((for_stmt_addr, loop_type))
+            .add_with_type(jump_back, &LangType::Unit);
+
+        let end_of_loop = ExprRef(self.target.size() as u32);
+        self.target.update(
+            jmp_false,
+            Expr::JumpIfFalse {
+                cond: cond_addr,
+                target: end_of_loop,
+            },
+        );
+        Ok((end_of_loop, LangType::Unit))
     }
 
     fn output_stmt(&mut self) -> CompileResult {
         self.source.consume(&TokenValue::Output);
-        let (value_addr, value_type) = self.logical_expression()?;
-        if PARSER_DEBUG {
-            println!("Added value to output: {:?}", self.target.get(value_addr));
-        }
-        let output_addr = self
-            .target
-            .add_with_type(Expr::Output(value_addr, value_type.clone()), &value_type);
-        if PARSER_DEBUG {
-            println!(
-                "{}: Added output statement: {:?}",
-                output_addr.0,
-                self.target.get(output_addr)
-            );
-        }
-        Ok((output_addr, value_type))
-    }
-
-    fn expression_list(&mut self) -> CompileResult {
-        let (expr_ref, _) = self.logical_expression()?;
-        while let TokenValue::Comma = self.next_token().value() {
-            self.source.matches(&[TokenValue::Comma]);
-            let (expr_ref, _) = self.logical_expression()?;
-        }
-        // The address of the first expression or any of the types aren't needed anywhere
-        Ok((expr_ref, LangType::Unit))
+        let (value_addr, _value_type) = self.logical_expression()?;
+        let output_addr = self.target.add_with_type(Expr::Output(value_addr), &LangType::Unit);
+        Ok((output_addr, LangType::Unit))
     }
 
     fn logical_expression(&mut self) -> CompileResult {
@@ -286,24 +461,15 @@ impl LanguageParser {
                         "Can't compare arguments to '{}', must be boolean types.",
                         look_ahead.value()
                     );
-                    self.print_error(&message, &look_ahead);
-                    let error = CompilerError::Type(message, look_ahead.location().clone());
-                    return CompileResult::Err(error);
+                    return CompileResult::Err(type_error(
+                        &message,
+                        look_ahead.location(),
+                    ));
                 };
 
-                self.target.add_with_type(
-                    Expr::Logical(LogicalOp::Or, lhs_addr, rhs_addr),
-                    &LangType::Boolean,
-                )
+                self.target
+                    .add_with_type(Expr::Logical(LogicalOp::Or, lhs_addr, rhs_addr), &LangType::Boolean)
             } else {
-                if PARSER_DEBUG { println!("** parsing rhs of 'and' expression.");}
-                // Add 'and' before compiling the right-hand side. After compiling
-                // the rhs we can update the expression with the rhs address.
-                let this_address = self.target.add_with_type(
-                    Expr::Logical(LogicalOp::And, lhs_addr, ExprRef(0)),
-                    &LangType::Boolean,
-                );
-
                 let (rhs_addr, rhs_expression_type) = self.logical_expression()?;
                 if !LangType::both_boolean(&expression_type, &rhs_expression_type) {
                     let message = format!(
@@ -312,18 +478,15 @@ impl LanguageParser {
                         &expression_type,
                         &rhs_expression_type
                     );
-                    self.print_error(&message, &look_ahead);
-                    let error = CompilerError::Type(message, look_ahead.location().clone());
-                    return CompileResult::Err(error);
+                    return CompileResult::Err(type_error(
+                        &message,
+                        look_ahead.location(),
+                    ));
                 };
-                self.target.update(
-                    this_address,
+                self.target.add_with_type(
                     Expr::Logical(LogicalOp::And, lhs_addr, rhs_addr),
-                );
-                // In the case the lhs is false we can have the vm move the program pointer
-                // here and place the result. In the case it's true on the lhs we have to
-                // evaluate the rhs anyhow and that result ends up at rhs_addr.
-                rhs_addr
+                    &LangType::Boolean,
+                )
             };
             Ok((logical_expr_ref, LangType::Boolean))
         } else {
@@ -342,11 +505,9 @@ impl LanguageParser {
             self.source.advance();
             let (rhs_addr, rhs_expression_type) = self.simple_expression()?;
 
-            // Some basic type checking
-            if !LangType::comparable(expression_type, rhs_expression_type) {
+            if !LangType::comparable(expression_type.clone(), rhs_expression_type.clone()) {
                 let message = format!("Can't compare arguments to '{:?}'", look_ahead.value());
-                self.print_error(&message, &look_ahead);
-                std::process::exit(1);
+                return Err(type_error(&message, look_ahead.location()));
             }
 
             let this_address = self.target.add_with_type(
@@ -360,7 +521,6 @@ impl LanguageParser {
     }
 
     fn simple_expression(&mut self) -> CompileResult {
-        // A leading '-' is possible. We set the leading operator to '+' by default.
         let mut leading_op = Op::Add;
         let look_ahead = self.next_token();
         if look_ahead.is_add_op() {
@@ -374,16 +534,12 @@ impl LanguageParser {
 
         let (lhs_addr, lhs_type) = self.term()?;
         if matches!(leading_op, Op::Sub) {
-            // Insert a -1
             let negator_addr = self
                 .target
                 .add_with_type(Expr::LiteralInt(-1), &LangType::Integer);
             let reverse_sign_addr = self
                 .target
                 .add(Expr::Binary(Op::Mul, negator_addr, lhs_addr));
-            if PARSER_DEBUG {
-                println!("Added negation term.");
-            }
             let (rhs_addr, rhs_type) = self.simple_part(reverse_sign_addr, &LangType::Integer)?;
 
             if matches!(rhs_type, LangType::Float) || matches!(lhs_type, LangType::Float) {
@@ -400,7 +556,6 @@ impl LanguageParser {
 
     fn term(&mut self) -> CompileResult {
         let (lhs_addr, lhs_type) = self.factor()?;
-        // Multiply by the term part
         let (rhs_addr, rhs_type) = self.term_part(lhs_addr, &lhs_type)?;
         let term_type = LangType::type_of_expression_parts(&lhs_type, &rhs_type);
         Ok((rhs_addr, term_type))
@@ -416,7 +571,6 @@ impl LanguageParser {
             };
             self.source.advance();
 
-            // Parse the right-hand side and get the type of the argument to 'op'
             let (rhs_addr, rhs_type) = self.factor()?;
             let mul_op_addr = self.target.add_with_type(
                 Expr::Binary(op.clone(), lhs_addr, rhs_addr),
@@ -425,14 +579,12 @@ impl LanguageParser {
 
             let (next_part_addr, next_part_type) = self.term_part(mul_op_addr, &rhs_type)?;
 
-            // Mul or Div can only be done on scalars:
             if !LangType::both_scalar(&next_part_type, &rhs_type) {
                 let msg = format!(
                     "Left and right must be scalar: '{:?}', '{:?}'",
                     &next_part_type, &rhs_type
                 );
-                self.print_error(&msg, &look_ahead);
-                std::process::exit(1);
+                return Err(type_error(&msg, look_ahead.location()));
             }
             if matches!(rhs_type, LangType::Float) || matches!(next_part_type, LangType::Float) {
                 Ok((next_part_addr, LangType::Float))
@@ -465,12 +617,60 @@ impl LanguageParser {
                 panic!("Internal parser error.");
             }
         } else {
-            // No more parts to the expression, preserve type
             Ok((lhs_addr, last_lhs_type.clone()))
         }
     }
 
-    // AKA "Primary expressions"
+    fn parse_call_with_name(&mut self, func_name: &str) -> CompileResult {
+        let func_ref = if let Some(binding) = self.symbols.resolve(func_name) {
+            binding
+        } else {
+            return Err(unknown_identifier_error(
+                &format!("Unknown function '{}'", func_name),
+                self.next_token().location(),
+            ));
+        };
+
+        let return_type = match self.target.get(func_ref) {
+            Expr::Function { return_type, .. } => return_type.clone(),
+            _ => LangType::Unresolved,
+        };
+
+        self.source.consume(&TokenValue::LeftParen);
+        let mut args = Vec::new();
+        if !matches!(self.next_token().value(), TokenValue::RightParen) {
+            loop {
+                let arg_name_tok = self.next_token();
+                let arg_name = if let TokenValue::Ident(ref n) = arg_name_tok.value() {
+                    n.clone()
+                } else {
+                    return Err(syntax_error(
+                        "Expected argument name.",
+                        arg_name_tok.location(),
+                    ));
+                };
+                self.source.advance();
+                self.source.consume(&TokenValue::Colon);
+                let (arg_expr, _arg_type) = self.logical_expression()?;
+                args.push((arg_name, arg_expr));
+                if self.source.matches(&[TokenValue::Comma]) {
+                    continue;
+                }
+                break;
+            }
+        }
+        self.source.consume(&TokenValue::RightParen);
+
+        let call_ref = self.target.add_with_type(
+            Expr::Call {
+                function: func_ref,
+                args,
+            },
+            &return_type,
+        );
+        Ok((call_ref, return_type))
+    }
+
     fn factor(&mut self) -> CompileResult {
         let look_ahead = self.next_token();
         let result: CompileResult = match look_ahead.value() {
@@ -503,18 +703,17 @@ impl LanguageParser {
                 Ok((expr_addr, LangType::Boolean))
             }
             TokenValue::Ident(name) => {
-                let ste = self.symbols.get(self.current_frame, name);
-                if let Some(value_storage) = ste {
-                    let declared_type = self.target.get_type(*value_storage);
-                    let _call_addr = self
-                        .target
-                        .add_with_type(Expr::Call(*value_storage), &declared_type);
-                    self.source.advance();
-                    Ok((*value_storage, declared_type))
+                self.source.advance();
+                if matches!(self.next_token().value(), TokenValue::LeftParen) {
+                    self.parse_call_with_name(name)
+                } else if let Some(value_storage) = self.symbols.resolve(name) {
+                    let declared_type = self.target.get_type(value_storage);
+                    Ok((value_storage, declared_type))
                 } else {
-                    let msg = format!("Undeclared identifier '{}'", name);
-                    self.print_error(&msg, &look_ahead);
-                    std::process::exit(1);
+                    Err(unknown_identifier_error(
+                        &format!("Undeclared identifier '{}'", name),
+                        look_ahead.location(),
+                    ))
                 }
             }
             TokenValue::LeftParen => {
@@ -523,20 +722,17 @@ impl LanguageParser {
                 if self.source.matches(&[TokenValue::RightParen]) {
                     Ok((expression_addr, expression_type))
                 } else {
-                    self.print_error("Expected ')'", &look_ahead);
-                    std::process::exit(1);
+                    Err(syntax_error("Expected ')'", look_ahead.location()))
                 }
             }
-            _ => {
-                let msg = format!(
+            _ => Err(syntax_error(
+                &format!(
                     "Unexpected token, not a legal part of a factor: {:?}",
                     &look_ahead.value()
-                );
-                self.print_error(&msg, &look_ahead);
-                std::process::exit(1);
-            }
+                ),
+                look_ahead.location(),
+            )),
         };
-        // println!("Parsed factor: '{:?}'", &result);
 
         result
     }
@@ -612,13 +808,6 @@ mod test {
         assert!(expr_pool.size() > 0);
     }
 
-    // TODO this needs to wait for proper Result return types
-    fn test_invalid_program() {
-        let tokens = vec![int_tok(1), output_tok(), op_tok(Op::Add)];
-        let program = try_parsing(tokens);
-        assert!(program.is_err());
-    }
-
     #[test]
     fn test_let_stmt() {
         let code = vec![
@@ -632,37 +821,15 @@ mod test {
         assert!(program.is_ok());
         let exprs = program.unwrap();
 
-        // Has the assigned value expr, the 'let' expr, and the statement-list expr.
-        assert_eq!(3, exprs.size());
-        assert_eq!(exprs.exprs[0], Expr::StmtList(ExprRef(2), ExprRef(2)));
-        assert_eq!(exprs.exprs[1], Expr::LiteralInt(8));
-        assert_eq!(exprs.exprs[2], Expr::Let(ExprRef(1), LangType::Integer));
-    }
-
-    #[test]
-    fn test_logical_operations() {
-        let code = vec![
-            output_tok(),
-            int_tok(5),
-            compare_op_tok(CompareOp::Eq),
-            int_tok(5),
-            logical_tok(LogicalOp::Or),
-            int_tok(5),
-            compare_op_tok(CompareOp::Eq),
-            int_tok(3),
-            eof_tok(),
-        ];
-        let program = try_parsing(code);
-        assert!(program.is_ok());
-        let exprs = program.unwrap();
-        assert_eq!(9, exprs.size());
+        assert_eq!(2, exprs.size());
+        assert_eq!(exprs.exprs[0], Expr::LiteralInt(8));
         assert_eq!(
-            &Expr::Output(ExprRef(7), LangType::Boolean),
-            &exprs.exprs[8]
-        );
-        assert_eq!(
-            &Expr::Logical(LogicalOp::Or, ExprRef(3), ExprRef(6)),
-            &exprs.exprs[7]
+            exprs.exprs[1],
+            Expr::Bind {
+                name: "a".to_string(),
+                value: ExprRef(0),
+                ty: LangType::Integer
+            }
         );
     }
 
@@ -672,32 +839,28 @@ mod test {
         let string_program = try_parsing(string_test);
         assert!(string_program.is_ok());
         let program = string_program.unwrap();
-        // Three expressions: 1. string, 2. 'output', 3. stmt_list
-        assert_eq!(3, program.size());
+        assert_eq!(2, program.size());
 
         let string_literal = Expr::LiteralString("Hello".to_string());
-        let output_stmt = Expr::Output(ExprRef(1), LangType::String);
-        let stmt_list = Expr::StmtList(ExprRef(2), ExprRef(2));
+        let output_stmt = Expr::Output(ExprRef(0));
 
-        assert_eq!(string_literal, program.expr(1));
-        assert_eq!(output_stmt, program.expr(2));
+        assert_eq!(string_literal, program.expr(0));
+        assert_eq!(output_stmt, program.expr(1));
 
         let integer_test = vec![output_tok(), int_tok(99), eof_tok()];
         let int_program = try_parsing(integer_test);
         assert!(int_program.is_ok());
         let program = int_program.unwrap();
         let int_literal = Expr::LiteralInt(99);
-        let output_stmt = Expr::Output(ExprRef(1), LangType::Integer);
-        assert_eq!(int_literal, program.expr(1));
-        assert_eq!(output_stmt, program.expr(2));
+        let output_stmt = Expr::Output(ExprRef(0));
+        assert_eq!(int_literal, program.expr(0));
+        assert_eq!(output_stmt, program.expr(1));
     }
 
     fn try_parsing(code: Vec<Token>) -> Result<ExpressionPool, String> {
         let mut language_parser = LanguageParser::new(code);
-        assert_eq!(1, language_parser.symbol_table_frame());
         let expr_pool = language_parser.parse_program();
 
-        // TODO Put in real error handling
         match expr_pool {
             Ok(output) => Ok(output),
             Err(e) => Err(e

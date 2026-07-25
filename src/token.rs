@@ -1,7 +1,12 @@
+//! Tokens, shared by the scanner and the compiler.
+//!
+//! `Op`, `CompareOp` and `LogicalOp` are reused unchanged inside instructions, so an
+//! operator never has to be translated between the two representations.
+
 use std::collections::HashMap;
 use std::fmt;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenLocation {
     pub line: usize,
     pub column: usize,
@@ -36,8 +41,11 @@ pub enum TokenValue {
     Let,
     Assign,
     For,
+    Func,
+    Return,
 
     // Symbols
+    Arrow,
     LeftParen,
     RightParen,
     SemiColon,
@@ -59,6 +67,8 @@ static RESERVED_WORDS: &[TokenValue] = &[
     TokenValue::Let,
     TokenValue::Else,
     TokenValue::For,
+    TokenValue::Func,
+    TokenValue::Return,
 ];
 
 pub fn reserved_words_lookup() -> HashMap<String, TokenValue> {
@@ -71,7 +81,7 @@ pub fn reserved_words_lookup() -> HashMap<String, TokenValue> {
 
 // Op is shared between tokens and expressions -- they exactly match token types
 // and types of operations in expressions.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Op {
     Add,
     Sub,
@@ -79,7 +89,7 @@ pub enum Op {
     Div,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CompareOp {
     Gt,
     Lt,
@@ -89,7 +99,7 @@ pub enum CompareOp {
     Gte,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogicalOp {
     And,
     Or,
@@ -98,15 +108,15 @@ pub enum LogicalOp {
 impl fmt::Display for TokenValue {
     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
         match self {
-            Self::Ident(n) => write!(f, "{}", &n),
+            Self::Ident(n) => write!(f, "{}", n),
             Self::Integer(i) => write!(f, "{}", i),
             Self::Float(flt) => write!(f, "{}", flt),
-            Self::Str(s) => write!(f, "\"{}\"", &s),
+            Self::Str(s) => write!(f, "\"{}\"", s),
             Self::Bool(b) => write!(f, "{}", b),
             Self::Unit => write!(f, "()"),
-            Self::Operator(op) => write!(f, "{}", &op),
-            Self::CompareOperator(op) => write!(f, "{}", &op),
-            Self::LogicalOperator(op) => write!(f, "{}", &op),
+            Self::Operator(op) => write!(f, "{}", op),
+            Self::CompareOperator(op) => write!(f, "{}", op),
+            Self::LogicalOperator(op) => write!(f, "{}", op),
             Self::Output => write!(f, "output"),
             Self::Input => write!(f, "input"),
             Self::If => write!(f, "if"),
@@ -114,6 +124,9 @@ impl fmt::Display for TokenValue {
             Self::Let => write!(f, "let"),
             Self::Assign => write!(f, ":="),
             Self::For => write!(f, "for"),
+            Self::Func => write!(f, "func"),
+            Self::Return => write!(f, "return"),
+            Self::Arrow => write!(f, "->"),
             Self::LeftParen => write!(f, "("),
             Self::RightParen => write!(f, ")"),
             Self::SemiColon => write!(f, ";"),
@@ -124,7 +137,7 @@ impl fmt::Display for TokenValue {
             Self::Dot => write!(f, "."),
             Self::DotDot => write!(f, ".."),
             Self::Colon => write!(f, ":"),
-            Self::Comment(c) => write!(f, "# {}", &c),
+            Self::Comment(c) => write!(f, "# {}", c),
             Self::Eof => write!(f, "EOF"),
         }
     }
@@ -200,100 +213,4 @@ impl Token {
             _ => false,
         }
     }
-
-    pub fn is_compare_op(&self) -> bool {
-        match self.value() {
-            TokenValue::CompareOperator(_) => true,
-            _ => false,
-        }
-    }
-}
-
-// helper functions
-pub fn no_loc() -> TokenLocation {
-    TokenLocation {
-        column: 0,
-        line: 0,
-        column_end: 0,
-    }
-}
-
-pub fn if_stmt_tok() -> Token {
-    Token(TokenValue::If, no_loc())
-}
-
-pub fn else_tok() -> Token {
-    Token(TokenValue::Else, no_loc())
-}
-
-pub fn output_tok() -> Token {
-    Token(TokenValue::Output, no_loc())
-}
-
-pub fn for_stmt_tok() -> Token {
-    Token(TokenValue::For, no_loc())
-}
-
-pub fn int_tok(n: i64) -> Token {
-    Token(TokenValue::Integer(n), no_loc())
-}
-
-pub fn flt_tok(n: f64) -> Token {
-    Token(TokenValue::Float(n), no_loc())
-}
-
-pub fn str_tok(s: &str) -> Token {
-    Token(TokenValue::Str(s.to_string()), no_loc())
-}
-
-pub fn op_tok(o: Op) -> Token {
-    Token(TokenValue::Operator(o), no_loc())
-}
-
-pub fn compare_op_tok(o: CompareOp) -> Token {
-    Token(TokenValue::CompareOperator(o), no_loc())
-}
-
-pub fn logical_tok(op: LogicalOp) -> Token {
-    Token(TokenValue::LogicalOperator(op), no_loc())
-}
-
-pub fn stmt_terminator_tok() -> Token {
-    Token(TokenValue::SemiColon, no_loc())
-}
-
-pub fn let_stmt_tok() -> Token {
-    Token(TokenValue::Let, no_loc())
-}
-
-pub fn equals_tok() -> Token {
-    Token(TokenValue::CompareOperator(CompareOp::Eq), no_loc())
-}
-
-pub fn assign_tok() -> Token {
-    Token(TokenValue::Assign, no_loc())
-}
-
-pub fn ident_tok(n: &str) -> Token {
-    Token(TokenValue::Ident(n.to_string()), no_loc())
-}
-
-pub fn left_brace_tok() -> Token {
-    Token(TokenValue::LeftBrace, no_loc())
-}
-
-pub fn right_brace_tok() -> Token {
-    Token(TokenValue::RightBrace, no_loc())
-}
-
-pub fn left_paren_tok() -> Token {
-    Token(TokenValue::LeftParen, no_loc())
-}
-
-pub fn right_paren_tok() -> Token {
-    Token(TokenValue::RightParen, no_loc())
-}
-
-pub fn eof_tok() -> Token {
-    Token(TokenValue::Eof, no_loc())
 }

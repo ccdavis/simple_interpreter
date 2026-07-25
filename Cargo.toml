@@ -4,3 +4,8 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+
+# Debug info in release builds so ./prof.sh can unwind and symbolise the VM loop.
+# This does not affect optimisation, only the size of the binary on disk.
+[profile.release]
+debug = true

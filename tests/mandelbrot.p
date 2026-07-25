@@ -17,8 +17,8 @@ let lower_boundary := bottom;
 let height := top - bottom;
 let width := right - left;
 
-let x_increment := width / x_resolution;
-let y_increment :=  height / y_resolution;
+let x_increment := width / Flt(x_resolution);
+let y_increment :=  height / Flt(y_resolution);
 
 output x_increment;
 output y_increment;
@@ -29,7 +29,7 @@ for (left < right) {
     let line := "";    
     //output "new line";
     for (bottom < top) {
-        points := points + 1;
+        points := points + 1.0;
         //output points;
 
         let in_mandelbrot := false;

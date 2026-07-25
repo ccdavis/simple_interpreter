@@ -1,9 +1,14 @@
+//! The token stream: lookahead, matching and error recovery.
+//!
+//! Deliberately knows nothing about the grammar -- that lives in `compiler`. Keeping the
+//! two apart is what lets the compiler read as a description of the language.
+
+use super::compiler::CompilerError;
 use super::token::{Token, TokenValue};
 
 pub struct ParserState {
     tokens: Vec<Token>,
     current: usize,
-    // TODO: errors and the file path of the source if any
 }
 
 impl ParserState {
@@ -12,7 +17,17 @@ impl ParserState {
         Self { tokens, current: 0 }
     }
 
-    // Conditionally match next token and consume it.
+    /// Does the next token have the same variant as `token`?
+    ///
+    /// Note that this deliberately does *not* short-circuit on EOF. An earlier version
+    /// returned `true` once the token stream was exhausted, which made `consume` accept
+    /// anything and `matches` match anything at the end of a file -- so a trailing `if`
+    /// would speculatively enter a non-existent `else` branch.
+    pub fn check(&self, token: &TokenValue) -> bool {
+        self.peek().same_type(token)
+    }
+
+    /// Conditionally match the next token and consume it. Returns whether it matched.
     pub fn matches(&mut self, types: &[TokenValue]) -> bool {
         let found = types.iter().any(|t| self.check(t));
         if found {
@@ -21,23 +36,25 @@ impl ParserState {
         found
     }
 
-    // Consume next token if an exact match or return error
-    pub fn consume(&mut self, t: &TokenValue) -> bool {
-        if self.check(t) {
-            self.advance();
-            true
+    /// Consume the next token, or report what was expected and what was actually there.
+    pub fn expect(&mut self, wanted: &TokenValue) -> Result<Token, CompilerError> {
+        if self.check(wanted) {
+            Ok(self.advance().clone())
         } else {
-            eprintln!("Wanted '{:?}', Unexpected token {:?}", &t, &self.peek());
-            //std::process::exit(1);
-            false
+            let found = self.peek().clone();
+            Err(CompilerError::Syntax(
+                format!("Expected '{}' but found '{}'", wanted, found.value()),
+                found.location().clone(),
+            ))
         }
     }
 
-    fn check(&self, token: &TokenValue) -> bool {
-        self.is_finished() || self.peek().same_type(token)
+    /// Index of the next token. Used to guarantee forward progress during error recovery.
+    pub fn position(&self) -> usize {
+        self.current
     }
 
-    fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         matches!(self.peek().value(), &TokenValue::Eof)
     }
 
@@ -47,8 +64,14 @@ impl ParserState {
             .expect("Expected an EOF token before reaching the end of the token list.")
     }
 
-    fn previous(&self) -> &Token {
-        &self.tokens[self.current - 1]
+    /// The most recently consumed token. Falls back to the current token at the very
+    /// start of the stream so this can never index out of bounds.
+    pub fn previous(&self) -> &Token {
+        if self.current == 0 {
+            self.peek()
+        } else {
+            &self.tokens[self.current - 1]
+        }
     }
 
     pub fn advance(&mut self) -> &Token {
@@ -56,5 +79,31 @@ impl ParserState {
             self.current += 1
         }
         self.previous()
+    }
+
+    /// Error recovery: skip tokens until we are positioned at something that plausibly
+    /// begins a new statement, so one syntax error doesn't cascade into a hundred.
+    pub fn synchronize(&mut self) {
+        while !self.is_finished() {
+            // A statement separator ends the damaged statement.
+            if matches!(self.peek().value(), TokenValue::SemiColon) {
+                self.advance();
+                return;
+            }
+            // These begin a statement, so stop *before* consuming them.
+            if matches!(
+                self.peek().value(),
+                TokenValue::Let
+                    | TokenValue::If
+                    | TokenValue::For
+                    | TokenValue::Output
+                    | TokenValue::Func
+                    | TokenValue::Return
+                    | TokenValue::RightBrace
+            ) {
+                return;
+            }
+            self.advance();
+        }
     }
 }

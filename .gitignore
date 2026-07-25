@@ -1,0 +1,21 @@
+# Build output
+/target
+
+# Profiling. profile.svg is a committed deliverable, everything else perf and
+# flamegraph leave behind is scratch and can be regenerated with ./prof.sh.
+perf.data
+perf.data.old
+*.perf
+*.folded
+*.svg
+!profile.svg
+
+# Scratch output. tests/mandelbrot.py and tests/mandelbrot.rb write mandelbrot.txt
+# next to wherever they are run from; the rest are ad-hoc interpreter dumps.
+mandelbrot.txt
+debug_*.txt
+full_debug.txt
+dump.txt
+dump.log
+output.txt
+*.log

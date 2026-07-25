@@ -1,3 +1,8 @@
+//! Scanner: source text to tokens.
+//!
+//! Hand-written with one character of lookahead. Comments are scanned as tokens and
+//! filtered out at the end, so a future pretty-printer could keep them.
+
 use super::token::{
     reserved_words_lookup, CompareOp, LogicalOp, Op, Token, TokenLocation, TokenValue,
 };
@@ -24,9 +29,10 @@ impl Scanner {
         }
     }
 
-    // TODO place-holder
+    /// Report a bad character or unterminated string and keep scanning, so one typo does
+    /// not hide the rest of the file.
     fn error(&self, msg: String) {
-        eprintln!("Syntax Error at {}, {}: {}", self.line, self.column, &msg)
+        eprintln!("Syntax Error at {}, {}: {}", self.line, self.column, msg)
     }
 
     fn is_finished(&self) -> bool {
@@ -62,8 +68,6 @@ impl Scanner {
     }
 
     fn scan_token(&mut self) -> Result<Token, String> {
-        // I include comments in the match because they are returned as tokens
-        // for use in preprocessing, like annotations or for pretty-printing.
         self.skip_whitespace();
         let c = self.advance();
         let token_value = match c {
@@ -81,7 +85,13 @@ impl Scanner {
                     TokenValue::Dot
                 }
             }
-            '-' => TokenValue::Operator(Op::Sub),
+            '-' => {
+                if self.match_char('>') {
+                    TokenValue::Arrow
+                } else {
+                    TokenValue::Operator(Op::Sub)
+                }
+            }
             '*' => TokenValue::Operator(Op::Mul),
             '+' => TokenValue::Operator(Op::Add),
             ';' => TokenValue::SemiColon,
@@ -110,6 +120,8 @@ impl Scanner {
             }
             '=' => TokenValue::CompareOperator(CompareOp::Eq),
             '/' => {
+                // Comments become tokens and are filtered out by `tokenize`, so a
+                // pretty-printer or annotation pass could still see them.
                 if self.match_char('/') {
                     let mut content = "".to_string();
                     while self.this_char() != '\n' && !self.is_finished() {
@@ -145,7 +157,6 @@ impl Scanner {
         if not_matched {
             return false;
         }
-        //self.current += 1;
         self.advance();
         true
     }
@@ -195,12 +206,12 @@ impl Scanner {
         if integer_literal {
             match content.parse() {
                 Ok(value) => Ok(TokenValue::Integer(value)),
-                Err(msg) => Err(format!("{} when parsing '{}'", msg, &content)),
+                Err(msg) => Err(format!("{} when parsing '{}'", msg, content)),
             }
         } else {
             match content.parse() {
                 Ok(value) => Ok(TokenValue::Float(value)),
-                Err(msg) => Err(format!("{} when parsing '{}'", msg, &content)),
+                Err(msg) => Err(format!("{} when parsing '{}'", msg, content)),
             }
         }
     }

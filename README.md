@@ -1,58 +1,82 @@
 The project demonstrates a technique for compiling a programming language to a flattened structure and interpreting it mostly left to right, rather than recursively top-down. The compiler adds to the target byte code in a natural recursive descent style.
 
-This approach ought to execute several times faster than classic tree-walking without significantly complicating the interpreter or target format.
+The parser and compiler design illustrate how to design a single pass parser-compiler with recursive descent.
+
+There's a hand rolled lexical analyzer to produce the tokens for the parser.
+
+The interpreter architecture performs several times faster than classic tree-walking without significantly complicating the interpreter or target format.
 
 It also has the benefit of being relatively  easy to translate to other intermediate representations and even assembly languages. 
 
-One disadvantage is that it will be harder to apply suphisticated optimizations since there's no AST, or at least one has to create one after the fact to analyze the program, then re-emit the flattened code if you wanted to optimize on a tree.
+One disadvantage is that it will be harder to apply sophisticated optimizations since there's no AST, or at least one has to create one after the fact to analyze the program, then re-emit the flattened code if you wanted to optimize on a tree.
+
+The interpreter ends up resembling a register machine like Lua's. 
+
+It executes pretty fast. The Mandelbrot benchmark runs nearly exactly as fast as the equivalent program on Ruby 3.2.3 and twice as fast as the CPython 3.12 benchmark program. Best of three on `tests/mandelbrot_bench.p` (400x400, 100 iterations per point), against line-for-line ports of the same program:
+
+| | time |
+|---|---|
+| ruby 3.2.3 | 0.31 s |
+| rust-interpreter-demo | 0.32 s |
+| python 3.12.3 | 0.66 s |
+
+
+I wrote the first version of the  lexer, parser, compiler and (flawed) interpreter by hand. Then I used Claude Opus4.6 to try to improve the interpreter, with mixed success. Later I used Opus 5 to review and clean up minor issues in the compiler and implement back-patching, allowing for a reasonable interpreter design and performance improvements.
 
 ## Goals
 
-The goal for now is to make a language and interpreter sufficient to write and test out interesting benchmark programs and try to maximize performance of the interpreter.
+The goal for now is to make a language and interpreter sufficient to write and test out interesting benchmark programs and try to maximize performance of the interpreter, while keeping a clean single-pass compiler implementation.
 
 ## Non Goals
 
 * An interesting programming language
 * Fully featured language  with data structures or modules
 
-
 ### Interpreter
 
-Unlike a classic byte code virtual machine, this interpreter takes expressions of the language directly (the `Expr` type in the code.) and treats them as bytecode at a somewhat higher level than a typical vm would. Nevertheless one could consider these expressions as a byte code.  See the `expression` module.
+The `Expr` type started out as the expressions of the language itself, treated as bytecode at a somewhat higher level than a typical vm would. It has drifted toward being real bytecode. The tree-shaped variants (`If`, `For`, `StmtList`) are replaced by explicit branches, and arithmetic split into one instruction per operand type. What's left is a three-address register machine with `LoadConst`, `BinaryFloat`, `BranchFalse`, `Call`, `Return`.  Each instruction names the slot it writes. See the `expression` module.
 
 The vm loops through a vector of expressions in order left to right, rather than navigating them semantically top-down as a tree. That ought to improve cache locality for better performance. If we show this interpretation strategy produces correct program execution, we could confidently make a simple translator from the expressions to WASM or even assembly. The expressions contain all the necessary information to generate labels for flow-control.
 
-I put in some effort to ensure all varients  of the `Expr` type require no more than8 bytes. I could probably get that lower with better use of side tables for types and references to lists.
+Two different kinds of index show up in the emitted expressions. Jump targets are absolute addresses into the instruction "tape", filled in by back-patching once the compiler knows where a block ends; see `if_stmt` and `for_stmt` in the compiler. Operands, on the other hand, are slots: Registers relative to the current call frame. The same instruction addresses a different register in each activation of a function. That's what makes recursion work without the compiler knowing anything about frames.
+
+All variants of the `Expr` type fit in 8 bytes, and a test in the `expression` module asserts it.  Keeping instructions to 8 bytes requires side tables: types live in an array parallel to the instructions rather than inside them, literals live in a constant pool, and slots are `u16`. There is a one-byte tag, a one-byte operator and three slots.
 
 ###   Performance and profiling
 
-The sample program runs about 12% as fast as an equivalent Python or Ruby program. That's not so bad really -- both Python and Ruby have had a lot of work to improve their  performance in recent versions. It's faster by a lot compared to a tree-walk interpreter I wrote a few years ago.
+The sample program now matches Ruby and runs about twice as fast as Python (numbers above). It's faster by a lot compared to a tree-walk interpreter I wrote a few years ago.
 
-Once I tested a 1600 x 1600 Mandelbrot image with 100 iterations per point against my language and Ruby and Python, I wanted to profile my interpreter. The Rust `flamegraph` package is a nice and mostly easy way to get flamegraphs working for compiled programs (once you have perf set up properly for your system.)
+Once I tested a 1600 x 1600 Mandelbrot image with 100 iterations per point against my language and Ruby and Python, I wanted to profile my interpreter. The Rust `flamegraph` package is a nice and mostly easy way to get flamegraphs working for compiled programs (once you have perf set up properly for your system.) `./prof.sh` wraps it up: it finds a usable `perf` itself, samples `cpu-clock` because WSL2 exposes no hardware PMU, and pipes the folded stacks through `c++filt` so the Rust v0 symbol names are readable.
 
-Unfortunately the Rust compiler is too good. The main `run()` method on the interpreter inlines any function calls it makes. So 99.9% of the time at the top of the graph is just in `run()` and I learned nothing. I should have realized there wasn't much to learn from a flamegraph anyhow, since the run function is mostly a big `match` doing simple work to a `state` vector, and any work it delegates -- which isn't much -- gets inlined.
+The Rust compiler is almost too good here. The main `run()` method inlines everything it calls, so ~97% of the graph is just `run()`. To get anything out of it you need DWARF call graphs and inline expansion, which is why the release profile includes debug info. With that, the inlined frames show up individually and the graph is useful.
 
-When I profile an unoptimized binary it shows accesses     on the `state` vec and that's about it -- these get inlined or optimized away in the release version of the binary.
+The big lesson was that **a sampling profile is a poor guide to what removing something will actually buy.** `perf` attributed only ~3.8% to bounds-checked indexing on the register vector. Removing those checks made the benchmark 1.94x faster (0.66 s to 0.34 s). The compare instruction really is cheap; what costs is the optimization the panic paths inhibit across the whole dispatch loop. Conversely, type dispatch *looked* like it should be expensive and was worth about 6%, because the branch it removed was highly predictable -- a loop takes the same arm every iteration.
+
+Skipping bounds checks needs justifying, so `ExpressionPool::verify()` walks the tape once before it runs and proves every slot lands inside its frame, every branch target inside the tape, and that the program ends with `Halt`. After that the VM can index unchecked. It's the same bargain a bytecode verifier makes: pay once, then trust the code.
 
 ###  Design improvement ideas
 
-#### Speed up type-generic operations 
+#### Speed up type-generic operations -- done
 
-Without fully building a machine specific JIT, I could take advantage of the fact that my compiler produces fully typed expressions. In the current design, operations on values are the smallest instruction and the type-specific operations are determined at runtime every time. There's just one `Add(lhs,rhs)` "instruction" expression. The interpreter chooses which block of code to do the addition depending on the types of the operands using a Rust "match" expression at runtime. This could be "just-in-time" or "ahead-of-time" (JIT or AOT.)
+This one is implemented, so what follows is a description rather than a plan.
 
-##### JIT 
+The old design had a single `Add(lhs, rhs)` instruction and the interpreter picked the right arithmetic with a `match` on the operand types, every time it executed. Since the compiler already knows every type, that match was re-deriving something it had been told.
+
+The AOT option below is what I did: the compiler emits the specialized instruction directly, on the spot, with no second pass. `Binary(Add, ..)` became `BinaryInt` / `BinaryFloat` / `ConcatStr`, and comparisons split the same way into `CompareInt` / `CompareFloat` / `CompareStr` / `CompareBool`. A type tag as a third byte would have pushed `Expr` to 12, so the type went into the instruction name instead of into a field.
+
+Doing it on the spot only works because operands are guaranteed to agree by the time an instruction is emitted, which is why the language now has no implicit int/float promotion. `Flt(x)` and `Int(x)` are explicit, mixing the two is a type error, and the error message names the conversion that fixes it. 
+
+It was worth about 6% performance. Less than I expected, for the reason in the profiling section: the branch it removed was already predicted well.
+
+##### JIT
 
 Instead of runtime dispatch to the right type of instruction, a JIT could realize that the particular expression will always use the same types  and skip the match, generating or plucking out a ready made function. In Rust you could do this with closures. That approach might hurt the cache efficiency so profiling would be called for.  
 
-This approach has the advantage that it can  adapt to statically typed or dynamically typed languages up to a point. As the interpreter runs it can usually know that every time it returns to an instruction the operands will be the same type as the first time (but not in all scenarios.) 
+This approach has the advantage that it can  adapt to statically typed or dynamically typed languages up to a point. As the interpreter runs it can usually know that every time it returns to an instruction the operands will be the same type as the first time (but not in all scenarios.) Since this language is statically typed the AOT route above was simpler and got the same result.
 
-##### AOT
+#### What's left
 
-Since the language in this project is statically typed, an ahead-of-time pass could plug in the right type-specific closures or swap out one expression for a more specific one.
-
-One could make a second tier of the `Expr` type that the compiler need not emit but that can be  deduced  as expressions get added to the target. A generic `Add` expression would be replaced by the type-specific expression varient. `Add(Expr, Expr)` becomes `AddFloats(f64,f64)` for instance.   For  flexibility the VM could support both type generic and type specific versions of operations.
-
-Depending on the compiler design this "specialization" could be done immediately by the compiler, but it might be that the type specific expression can't be known on the spot and a pass over the target output is needed before starting the  VM.
+The remaining headroom is the `Value` representation itself. It's a 16-byte enum with a `Drop` impl, so every register write costs a drop check (~3.5%) on top of the write. Making it `Copy` sounds obvious and doesn't work on its own: `line := line + "*"` allocates at run time, and replacing the `Rc<String>` with an index into a string table means nothing ever frees the intermediates -- about 2 GB of dead strings on `tests/mandelbrot.p`. The `Rc` is what frees them. Doing it properly needs a garbage collector, and manual refcounting just puts the branch back.
 
 #### Fully replace expressions / instructions with function pointers / closures
 
@@ -72,21 +96,19 @@ Finally, I have to note that aside from likely performance benefits, the functio
 
 Since the `Expr` enums are much like rather high-level  assembly language, one could try to transpile them to a real intermediate representation for a backend like QBE or Cranelift or LLVM. Or, you could make a translation layer to true assembly even. Labeling addresses and managing the stack would be some extra work.
 
-## Parser and Compiler
+## Parser and Compiler Details
 
-The parser works its way top-down recursively through the `source` input tokens to terminals in the language's grammar.  It's organized so that each parse function for an expression varient adds an expression to the `target` in order. The parsing order transforms the  hypothetical syntax tree to the flat structure the interpreter needs. 
+The parser works its way top-down recursively through the `source` input tokens to terminals in the language's grammar.  It's organized so that each parse function for an expression variant adds an expression to the `target` in order. The parsing order transforms the  hypothetical syntax tree to the flat structure the interpreter needs. 
 
-The single pass compilation process uses the parser and a symbol table   to remember symbol locations -- every time the parser adds an expression to the `target` output, it gets the "address" and data type of the expression back.  When it has added a variable's declaration it can store that address in a symbol table along with the current scope level and data types. Some type checking can take place during parsing with information at hand, but some requires lookups from  the symbol table when variables or functions defined elsewhere are used.
+The single pass compilation process uses the parser and a symbol table to remember where values live -- every parse function returns the slot holding its result along with that result's data type. When it has parsed a variable's declaration it stores that slot in the symbol table, scoped, along with the type. Type checking then happens on the way up as those pairs are threaded through the expression grammar, with symbol table lookups for names defined elsewhere.
 
-I needed to compromise  somewhat on the expression type to communicate some lower level behavior to the vm, and in the compiler I had to do a few tricks to change up parsing order to  acomadate the way the vm operates so it gets enough information to jump over conditional blocks or perform loops.  Mostly this looks similar to how recursive descent parsers generate assembly language labels for variable declarations  and expression results, but in this case we use an ever incrementing address instead of labels for an assembler. 
+Slots are allocated and reused rather than handed out one per expression: variables sit at the bottom of a frame, expression temporaries stack above them and are released as they're consumed, and everything is released at each statement boundary. A frame ends up as large as the peak number of values rather than the instruction count -- `fib` needs 5 slots for a ~20-instruction body. The one subtlety is that a block's variables have to be allocated above any temporary the enclosing construct still holds on to, or a local declared inside a loop body could overwrite the condition the loop is about to re-test.
 
-It was hard to entirely avoid having the output of the compiler influenced by the working of the virtual machine. Because I was trying to only emit normal PL expressions I had to contort bits of the interpreter to compensate, and also had to introduce a couple of expressions coming out of the compiler that look more like machine instructions.
-
-There's a hand rolled lexical analyzer to produce the tokens for the parser.
+This design is necessary to implement control flow well in the interpreter. The trick is not to derive jump targets from the shape of the tree. Emit an explicit `Branch` / `BranchFalse` with a placeholder, keep its address in a local, and patch it once you know where the block ended. `for` loops emit the condition *inside* the loop so it re-evaluates properly, and `and` / `or` lower to branches around a result slot, which is what makes them short-circuit correctly even in a loop condition.
 
 ## The Language
 
-The language currently only has the bare minimum features to write interesting benchmark programs. (Well, I included several data types and an 'output' statement too.) No functions yet, just variables, "for" loops, "if" statements and logical operators and comparison operators and arithmetic.
+The language has the bare minimum features to write interesting benchmark programs: variables, "for" loops, "if" statements, logical and comparison operators, arithmetic, an 'output' statement, several data types -- and functions, including recursion.
 
 I've written a naive Mandelbrot set renderer as a first real program to benchmark. 
 
@@ -102,9 +124,9 @@ if (x > y) {
     result := false;
 };
 
-let factors :=0;
-for (x < y>) {    
-    if (x / 9 = 0.0 and x / 2 = 0.0) {
+let factors := 0;
+for (x < y) {
+    if (x / 9 * 9 = x and x / 2 * 2 = x) {
         output "Factor of 9 and two!";
         output x;
         factors := factors + 1
@@ -115,10 +137,31 @@ output "Total factors of 9 and two:";
 output factors
 ```
 
-The above uses all the currently available language features. (Yes, this is not an interesting benchmark.) 
+That prints 55. (Yes, this is not an interesting benchmark.) There's no modulo operator yet, hence the `x / 9 * 9 = x` divisibility test -- `/` on two integers is integer division.
 
-As in Pascal, the ';' separates statements rather than terminate them. In addition, taking a page from Rust, statements really function like expressions internally and always have a value. The last statement in a list needs no terminating semicolon; if you add one it functions like Rust: Instead of returning the value of the last statement-expression it adds a "unit" expression after the semicolon and returns the Unit type and value. I haven't exposed that behavior to the language yet but plan to have it operate for function return values and maybe conditionals.
+Functions take named arguments and need type annotations:
+
+```
+func factorial(n: Int) -> Int {
+    if (n <= 1) { return 1 };
+    return n * factorial(n: n - 1)
+};
+
+output factorial(n: 10)
+```
+
+Conversions between `Int` and `Float` are explicit, Pascal style, named after the type:
+
+```
+let width := 3.0;
+let steps := 400;
+let increment := width / Flt(steps);
+```
+
+`Int(x)` goes the other way and takes the integer part, truncating toward zero, so `Int(-2.9)` is `-2`. There's no implicit promotion at all -- `1 + 2.5` is a type error, and so is passing an `Int` where a `Float` parameter is declared. See `examples/` for a directory of small working programs, one per feature.
+
+As in Pascal, the ';' separates statements rather than terminating them, so the last statement in a list needs no semicolon -- though a trailing one is allowed and means nothing. Some statements have a value and some don't: `output` and `let` yield theirs, while an assignment or an `if` yields nothing, and the program reports the value of its last top-level statement. I'd like to expose that properly one day so `if` can be used as an expression and blocks can yield values the way Rust's do.
 
 The '(',')' symbols are redundant in the "if" and "for" statements. The ':=' assignment statement is also used on variable declaration which I don't love, though maybe it's fine. 
 
-at some point I'd like to add mutable and immutable variables in case that helps with performance tuning when I add functions. Also I'd like some basic structured data type like arrays at least to make more algorithms easier to express.
+at some point I'd like to add mutable and immutable variables in case that helps with performance tuning. Also I'd like some basic structured data type like arrays at least to make more algorithms easier to express.
